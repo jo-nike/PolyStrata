@@ -33,6 +33,8 @@ struct Sampling {
     float penalty_repeat = 1.f, penalty_freq = 0.f, penalty_present = 0.f;
     unsigned long long seed = 0;
     std::vector<std::pair<int32_t, float>> logit_bias;   ///< per-request (token_id, bias) pairs (#436); <= -100 excludes
+    int logprobs = -1;                ///< per-request `logprobs=K` (0..20): an LP line after each T line; -1: none
+    std::vector<int32_t> lp_allowed;  ///< per-request `allowed=a,b,c`: the LP line names only these ids
 };
 
 /// Parse `id:bias,id:bias,...` into `out`. Empty string succeeds with empty `out`.

@@ -2403,6 +2403,40 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
     return !out.empty();
 }
 
+// logprobs=K / allowed=a,b,c: one `LP` line right after a `T` line, from the logits the token was picked from (before
+// penalties, bias and temperature), in the main engine's format (engine/src/program/generate.cpp emit_lp_line), so the
+// server's one reader serves both: "LP <the token's logprob>", then " id:logprob" for each named id (allowed) or for the
+// top K.  "LP nan" when this token has no host logits.  Only a request that asked reaches it.
+void emit_lp_line(const float* row, int n_vocab, int32_t token, const Sampling& s) {
+    if (s.logprobs < 0) return;
+    if (row == nullptr || token < 0 || token >= n_vocab) {
+        std::printf("LP nan\n");
+        return;
+    }
+    float mx = -INFINITY;
+    for (int v = 0; v < n_vocab; ++v) mx = std::max(mx, row[v]);
+    double se = 0.0;
+    for (int v = 0; v < n_vocab; ++v) se += std::exp((double) row[v] - (double) mx);
+    const double lse = (double) mx + std::log(se);
+    std::printf("LP %.6f", (double) row[token] - lse);
+    if (!s.lp_allowed.empty()) {
+        for (const int32_t id : s.lp_allowed) {
+            if (id == token || id < 0 || id >= n_vocab) continue;
+            std::printf(" %d:%.6f", (int) id, (double) row[id] - lse);
+        }
+    } else if (s.logprobs > 0) {
+        static std::vector<int32_t> ord;
+        ord.resize((size_t) n_vocab);
+        for (int v = 0; v < n_vocab; ++v) ord[(size_t) v] = v;
+        const int kk = std::min(s.logprobs, n_vocab);
+        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
+                          [&](int32_t a, int32_t b) { return row[a] > row[b]; });
+        for (int j = 0; j < kk; ++j)
+            std::printf(" %d:%.6f", (int) ord[(size_t) j], (double) row[ord[(size_t) j]] - lse);
+    }
+    std::printf("\n");
+}
+
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
@@ -2414,6 +2448,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     img_keys.clear();
     extra_marks.clear();
     s.logit_bias.clear();
+    s.logprobs = -1;
+    s.lp_allowed.clear();
     gram = GenGrammarReq{};
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
@@ -2459,6 +2495,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
         } else if (key == "logit_bias") {
             if (!parse_logit_bias(v, s.logit_bias)) return false;
+        } else if (key == "logprobs") {
+            char* end = nullptr;
+            const long k = std::strtol(v, &end, 10);
+            if (end == v || *end != '\0' || k < 0) return false;
+            s.logprobs = (int) std::min<long>(k, 20);
+        } else if (key == "allowed") {
+            if (!parse_ids(v, s.lp_allowed)) return false;
         } else if (key == "grammar") {
             if (*v == '\0') return false;
             gram.gid = v;
@@ -5876,6 +5919,7 @@ int serve(Session& ss) {
                                                   gmask);
                 if (req_grammar) req_grammar->accept(first);
                 std::printf("T %d\n", (int) first);
+                emit_lp_line(slots[(size_t) admit].first.data(), engine.n_vocab(), first, s);
                 std::fflush(stdout);
                 r.produced = 1;
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
@@ -5989,11 +6033,15 @@ int serve(Session& ss) {
                 // the answer's tokens: generate() flushes after each one it shows on its own and once after the
                 // tokens a verify step accepts, before the answer can end
                 const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
+                // logprobs: generate() picks from host logits (no on-card greedy pick) so picked_from is the
+                // token's own row, as --top-probs does; every request sets it, so it never outlives one
+                ss.reads_logits = s.logprobs >= 0;
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
                         std::printf("T %d\n", (int) t);
+                        emit_lp_line(ss.picked_from, engine.n_vocab(), t, s);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
